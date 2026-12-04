@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAuth, authError } from "@/lib/auth";
 import prisma from "@/lib/prisma";
 import { Runner } from "@/lib/runner";
+import { composeSubmissionCode, parseJudgeConfig } from "@/lib/exams/judge";
 
 // POST /api/exams/[examId]/run — run code against sample test cases only
 export async function POST(
@@ -41,11 +42,26 @@ export async function POST(
       );
     }
 
-    // Get sample test cases only
-    const testCases = await prisma.examTestCase.findMany({
-      where: { problemId, isSample: true },
-      orderBy: { id: "asc" },
+    // Load the problem scoped to this exam (prevents cross-exam problem IDs)
+    const problem = await prisma.examProblem.findFirst({
+      where: { id: problemId, examId },
+      include: {
+        testCases: { where: { isSample: true }, orderBy: { id: "asc" } },
+      },
     });
+
+    if (!problem) {
+      return NextResponse.json({ error: "Problem not found" }, { status: 404 });
+    }
+
+    if (problem.supportedLangs.length > 0 && !problem.supportedLangs.includes(language)) {
+      return NextResponse.json(
+        { error: `Language "${language}" is not supported for this problem` },
+        { status: 400 }
+      );
+    }
+
+    const testCases = problem.testCases;
 
     if (testCases.length === 0) {
       return NextResponse.json(
@@ -54,10 +70,19 @@ export async function POST(
       );
     }
 
-    // Run code against each sample test case
-    const results = [];
-    for (const tc of testCases) {
-      const result = await Runner.execute(language, code, tc.input);
+    // Function-mode problems get a hidden harness around the candidate's code.
+    const judgeConfig = parseJudgeConfig(problem.judgeConfig);
+    const sourceCode = composeSubmissionCode(code, language, judgeConfig);
+
+    // Compile once, then run every sample test case in parallel.
+    const testResults = await Runner.executeBatch(
+      language,
+      sourceCode,
+      testCases.map((tc) => tc.input),
+    );
+
+    const results = testCases.map((tc, index) => {
+      const result = testResults[index];
 
       const actualOutput = (result.stdout || "").trim();
       const expectedOutput = tc.output.trim();
@@ -73,7 +98,7 @@ export async function POST(
         verdict = "Wrong Answer";
       }
 
-      results.push({
+      return {
         input: tc.input,
         expectedOutput: tc.output,
         actualOutput,
@@ -81,8 +106,8 @@ export async function POST(
         passed,
         error: result.stderr || "",
         executionTime: result.executionTime,
-      });
-    }
+      };
+    });
 
     return NextResponse.json({ results });
   } catch (err) {

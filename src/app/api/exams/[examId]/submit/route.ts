@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAuth, authError } from "@/lib/auth";
 import prisma from "@/lib/prisma";
 import { Runner } from "@/lib/runner";
+import { composeSubmissionCode, parseJudgeConfig } from "@/lib/exams/judge";
 
 // POST /api/exams/[examId]/submit — submit code for a problem (runs against ALL test cases)
 export async function POST(
@@ -47,44 +48,61 @@ export async function POST(
       include: { testCases: true },
     });
 
-    if (!problem) {
+    if (!problem || problem.examId !== examId) {
       return NextResponse.json({ error: "Problem not found" }, { status: 404 });
     }
 
-    // Run code against all test cases
+    if (problem.supportedLangs.length > 0 && !problem.supportedLangs.includes(language)) {
+      return NextResponse.json(
+        { error: `Language "${language}" is not supported for this problem` },
+        { status: 400 }
+      );
+    }
+
+    // Function-mode problems get a hidden harness around the candidate's code.
+    const judgeConfig = parseJudgeConfig(problem.judgeConfig);
+    const sourceCode = composeSubmissionCode(code, language, judgeConfig);
+
+    // Compile once, then run all test cases in parallel.
+    const testResults = await Runner.executeBatch(
+      language,
+      sourceCode,
+      problem.testCases.map((tc) => tc.input),
+    );
+
     let passedTests = 0;
     const totalTests = problem.testCases.length;
     let finalVerdict = "Accepted";
     let lastOutput = "";
     let lastError = "";
 
-    for (const tc of problem.testCases) {
-      const result = await Runner.execute(language, code, tc.input);
-
+    problem.testCases.forEach((tc, index) => {
+      const result = testResults[index];
       const actualOutput = (result.stdout || "").trim();
       const expectedOutput = tc.output.trim();
 
+      let verdict = "Accepted";
       if (!result.success) {
         if (result.timedOut) {
-          finalVerdict = "Time Limit Exceeded";
+          verdict = "Time Limit Exceeded";
         } else if (result.stderr?.toLowerCase().includes("error")) {
-          finalVerdict = "Compilation Error";
+          verdict = "Compilation Error";
         } else {
-          finalVerdict = "Runtime Error";
+          verdict = "Runtime Error";
         }
-        lastError = result.stderr || "";
-        break;
+      } else if (actualOutput !== expectedOutput) {
+        verdict = "Wrong Answer";
       }
 
-      if (actualOutput !== expectedOutput) {
-        finalVerdict = "Wrong Answer";
+      if (verdict === "Accepted") {
+        passedTests++;
+      } else if (finalVerdict === "Accepted") {
+        // Report the first failing verdict (hidden later failures still counted).
+        finalVerdict = verdict;
         lastOutput = actualOutput;
-        break;
+        lastError = result.stderr || "";
       }
-
-      passedTests++;
-      lastOutput = actualOutput;
-    }
+    });
 
     if (passedTests === totalTests) {
       finalVerdict = "Accepted";

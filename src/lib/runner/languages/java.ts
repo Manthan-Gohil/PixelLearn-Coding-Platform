@@ -17,8 +17,13 @@ export const javaStrategy: LanguageStrategy = {
   runCommand: ["java", "Main"],
 
   preprocess(code: string) {
-    // Strip 'public' from 'public class Main' to avoid filename/class conflicts
-    const processed = code.replace(/public\s+class\s+Main/g, "class Main");
+    // Java requires a public top-level class to live in a file with the same
+    // name. We always write Main.java, so strip `public` from every top-level
+    // class/interface/enum (including LeetCode-style `public class Solution`).
+    const processed = code.replace(
+      /\bpublic\s+(class|interface|enum)\s+/g,
+      "$1 ",
+    );
     return { code: processed };
   },
 };

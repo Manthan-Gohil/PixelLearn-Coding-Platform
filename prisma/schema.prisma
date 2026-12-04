@@ -275,7 +275,8 @@ model ExamProblem {
   points         Int      @default(100)
   timeLimit      Int      @default(2)    // seconds per test case
   memoryLimit    Int      @default(256)  // MB
-  supportedLangs String[] // ["cpp", "python", "java", "javascript"]
+  supportedLangs String[] // ["cpp", "c", "python", "java", "javascript"]
+  judgeConfig    Json?    // Optional function-mode config: templates + harness (prefix/suffix) per language
   order          Int
 
   exam           Exam     @relation(fields: [examId], references: [id], onDelete: Cascade)

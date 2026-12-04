@@ -156,4 +156,93 @@ export class Runner {
       }
     }
   }
+
+  /**
+   * Executes the same program against multiple stdin inputs.
+   *
+   * Used by the exam judge: the program is compiled ONCE and every test case
+   * then runs in parallel (bounded by the container concurrency limit).
+   * This replaces N compiles + N runs with 1 compile + N parallel runs.
+   */
+  static async executeBatch(
+    language: string,
+    code: string,
+    inputs: string[],
+  ): Promise<RunnerResult[]> {
+    if (inputs.length === 0) return [];
+
+    const failure = (stderr: string): RunnerResult => ({
+      stdout: "",
+      stderr,
+      exitCode: 1,
+      executionTime: 0,
+      success: false,
+      plots: [],
+    });
+
+    // The remote runner service only exposes a single-execution endpoint.
+    if (CODE_RUNNER_URL) {
+      const results: RunnerResult[] = [];
+      for (const input of inputs) {
+        results.push(await Runner.execute(language, code, input));
+      }
+      return results;
+    }
+
+    const strategy = getStrategy(language);
+    if (!strategy) {
+      const supported = getSupportedLanguages().join(", ");
+      return inputs.map(() =>
+        failure(
+          `Unsupported language: "${language}". Supported languages: ${supported}`,
+        ),
+      );
+    }
+
+    const dockerAvailable = await DockerExecutor.isAvailable();
+    if (!dockerAvailable) {
+      return inputs.map(() =>
+        failure(
+          "Docker is not available. Please ensure Docker Desktop is installed and running.",
+        ),
+      );
+    }
+
+    const jobId = randomUUID();
+    const jobDir = path.join(JOBS_DIR, jobId);
+
+    try {
+      await fs.mkdir(jobDir, { recursive: true });
+
+      let sourceCode = code;
+      if (strategy.preprocess) {
+        const preprocessed = strategy.preprocess(code);
+        sourceCode = preprocessed.code;
+      }
+
+      await fs.writeFile(
+        path.join(jobDir, strategy.filename),
+        sourceCode,
+        "utf-8",
+      );
+
+      const rawResults = await DockerExecutor.executeBatch(
+        strategy,
+        jobDir,
+        inputs,
+      );
+
+      return rawResults.map((result) =>
+        strategy.postprocess
+          ? strategy.postprocess(result)
+          : { ...result, plots: [] },
+      );
+    } finally {
+      try {
+        await fs.rm(jobDir, { recursive: true, force: true });
+      } catch {
+        console.warn(`[Runner] Failed to clean up job directory: ${jobDir}`);
+      }
+    }
+  }
 }

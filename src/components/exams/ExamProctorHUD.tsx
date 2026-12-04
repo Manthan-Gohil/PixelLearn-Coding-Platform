@@ -7,7 +7,6 @@ import {
   Video,
   VideoOff,
   Eye,
-  AlertTriangle,
   Sparkles,
   ChevronDown,
   ChevronUp,
@@ -22,7 +21,6 @@ interface ExamProctorHUDProps {
   currentExpression: FacialExpression;
   isLookingAway: boolean;
   isFaceDetected: boolean;
-  activeWarning: string | null;
 }
 
 export default function ExamProctorHUD({
@@ -32,7 +30,6 @@ export default function ExamProctorHUD({
   currentExpression,
   isLookingAway,
   isFaceDetected,
-  activeWarning,
 }: ExamProctorHUDProps) {
   const [collapsed, setCollapsed] = useState(false);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -88,21 +85,6 @@ export default function ExamProctorHUD({
 
   return (
     <>
-      {/* ── Active Warning Notification Toast ── */}
-      {activeWarning && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[400] max-w-lg w-full px-4 animate-slide-down">
-          <div className="bg-red-950/90 border-2 border-red-500/80 backdrop-blur-xl p-3.5 rounded-2xl shadow-2xl flex items-center gap-3 text-white">
-            <div className="w-8 h-8 rounded-full bg-red-500/20 flex items-center justify-center shrink-0 border border-red-500/50">
-              <AlertTriangle className="w-4 h-4 text-red-400 animate-bounce" />
-            </div>
-            <div className="flex-1 text-xs">
-              <p className="font-extrabold text-red-300">Proctor Alert</p>
-              <p className="text-neutral-200 mt-0.5">{activeWarning}</p>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* ── Hidden video element for hook canvas frame extraction ── */}
       <video
         ref={videoElementRef}

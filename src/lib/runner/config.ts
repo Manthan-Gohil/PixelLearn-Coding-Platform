@@ -19,6 +19,13 @@ export const JOBS_DIR = path.resolve(process.cwd(), "jobs");
 export const DOCKER_TIMEOUT_MS = 10_000; // 10 seconds
 
 /**
+ * Maximum time for the compilation step (C/C++/Java).
+ * Generous enough to absorb a cold container start / image load, which can
+ * otherwise exceed the execution timeout on the very first run.
+ */
+export const DOCKER_BUILD_TIMEOUT_MS = 30_000; // 30 seconds
+
+/**
  * Docker memory limit per container.
  * Prevents a single execution from consuming all host memory.
  */

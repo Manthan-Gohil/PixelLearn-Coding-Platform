@@ -140,7 +140,7 @@ export default function ExamEditorPage() {
     points: 100,
     timeLimit: 2,
     memoryLimit: 256,
-    supportedLangs: ["cpp", "python", "java", "javascript"],
+    supportedLangs: ["cpp", "c", "python", "java", "javascript"],
     multiBoxTestCases: [
       { inputs: ["2 7 11 15", "9"], output: "0 1", isSample: true },
       { inputs: ["3 2 4", "6"], output: "1 2", isSample: true },
@@ -270,7 +270,7 @@ export default function ExamEditorPage() {
           points: 100,
           timeLimit: 2,
           memoryLimit: 256,
-          supportedLangs: ["cpp", "python", "java", "javascript"],
+          supportedLangs: ["cpp", "c", "python", "java", "javascript"],
           multiBoxTestCases: [
             { inputs: new Array(paramCount).fill(""), output: "", isSample: true },
           ],
@@ -1179,14 +1179,13 @@ function AddMultiBoxTestCaseForm({
   paramLabels: string[];
   onAdd: (inputs: string[], output: string, isSample: boolean) => void;
 }) {
-  const [inputs, setInputs] = useState<string[]>(new Array(Math.max(1, paramLabels.length)).fill(""));
+  const [inputs, setInputs] = useState<string[]>([]);
   const [output, setOutput] = useState("");
   const [isSample, setIsSample] = useState(false);
   const [show, setShow] = useState(false);
 
-  useEffect(() => {
-    setInputs(new Array(Math.max(1, paramLabels.length)).fill(""));
-  }, [paramLabels.length]);
+  const boxCount = Math.max(1, paramLabels.length);
+  const boxValues = Array.from({ length: boxCount }, (_, index) => inputs[index] ?? "");
 
   if (!show) {
     return (
@@ -1203,7 +1202,7 @@ function AddMultiBoxTestCaseForm({
     <div className="mt-3 p-3.5 rounded-lg bg-surface-card border border-border space-y-3">
       <h5 className="text-xs font-bold text-text-primary">Add Test Case (Multi-Box Input)</h5>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-        {inputs.map((inp, idx) => (
+        {boxValues.map((inp, idx) => (
           <div key={idx}>
             <label className="text-[10px] text-text-muted block mb-0.5">
               {paramLabels[idx] || `Input #${idx + 1}`}
@@ -1211,9 +1210,11 @@ function AddMultiBoxTestCaseForm({
             <input
               value={inp}
               onChange={(e) => {
-                const updated = [...inputs];
-                updated[idx] = e.target.value;
-                setInputs(updated);
+                setInputs((prev) => {
+                  const updated = [...prev];
+                  updated[idx] = e.target.value;
+                  return updated;
+                });
               }}
               placeholder="Input value"
               className="w-full p-2 rounded bg-[#0a0a0a] border border-border text-xs text-text-primary font-mono focus:outline-none"
@@ -1249,13 +1250,13 @@ function AddMultiBoxTestCaseForm({
           </button>
           <button
             onClick={() => {
-              onAdd(inputs, output, isSample);
-              setInputs(new Array(Math.max(1, paramLabels.length)).fill(""));
+              onAdd(boxValues, output, isSample);
+              setInputs([]);
               setOutput("");
               setIsSample(false);
               setShow(false);
             }}
-            disabled={!output.trim() || inputs.every((i) => !i.trim())}
+            disabled={!output.trim() || boxValues.every((i) => !i.trim())}
             className="px-3 py-1 rounded bg-[#E6C212] text-black text-xs font-semibold hover:bg-[#c9a810] disabled:opacity-40 transition-colors"
           >
             Save Test Case

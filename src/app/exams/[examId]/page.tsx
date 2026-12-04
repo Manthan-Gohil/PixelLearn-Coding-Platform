@@ -34,6 +34,7 @@ import {
   Video,
   Volume2,
   UserCheck,
+  RotateCcw,
 } from "lucide-react";
 import { useExamProctor } from "@/hooks/useExamProctor";
 import ExamProctorHUD from "@/components/exams/ExamProctorHUD";
@@ -60,6 +61,11 @@ interface ExamProblem {
   timeLimit?: number;
   memoryLimit?: number;
   supportedLangs: string[];
+  judgeConfig?: {
+    mode?: "stdin" | "function";
+    functionName?: string;
+    templates?: Record<string, string>;
+  } | null;
   testCases: { id: string; input: string; output: string }[];
 }
 
@@ -84,17 +90,37 @@ interface SubmitResult {
 
 const LANG_MAP: Record<string, string> = {
   cpp: "C++ (GCC)",
+  c: "C (GCC)",
   python: "Python 3",
   java: "Java (OpenJDK)",
   javascript: "JavaScript (Node.js)",
 };
 
+type FullscreenDocument = Document & {
+  webkitExitFullscreen?: () => Promise<void> | void;
+  webkitFullscreenElement?: Element | null;
+  mozFullScreenElement?: Element | null;
+  msFullscreenElement?: Element | null;
+};
+
+type FullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+  msRequestFullscreen?: () => Promise<void> | void;
+};
+
 const MONACO_LANG_MAP: Record<string, string> = {
   cpp: "cpp",
+  c: "c",
   python: "python",
   java: "java",
   javascript: "javascript",
 };
+
+function getProblemStarter(problem: ExamProblem | undefined, lang: string): string {
+  const template = problem?.judgeConfig?.templates?.[lang];
+  if (typeof template === "string" && template.length > 0) return template;
+  return STARTER_CODE[lang] || "";
+}
 
 const STARTER_CODE: Record<string, string> = {
   cpp: `#include <iostream>
@@ -110,6 +136,14 @@ int main() {
     
     // Write your solution here
     
+    return 0;
+}
+`,
+  c: `#include <stdio.h>
+
+int main(void) {
+    // Write your solution here
+
     return 0;
 }
 `,
@@ -186,6 +220,8 @@ export default function ExamInterfacePage() {
   const [showPasteAlert, setShowPasteAlert] = useState(false);
   const [copiedExample, setCopiedExample] = useState<number | null>(null);
   const violationCount = useRef(0);
+  const lastTabEventRef = useRef(0);
+  const [tabSwitchWarnings, setTabSwitchWarnings] = useState(0);
   const completed = useRef(false);
 
   // Full-screen state & enforcement
@@ -202,11 +238,12 @@ export default function ExamInterfacePage() {
   // ── Helper: Exit fullscreen safely ──
   const exitExamFullscreen = async () => {
     try {
-      if (typeof document !== "undefined" && document.fullscreenElement) {
-        if (document.exitFullscreen) {
-          await document.exitFullscreen();
-        } else if ((document as any).webkitExitFullscreen) {
-          await (document as any).webkitExitFullscreen();
+      const doc = document as FullscreenDocument;
+      if (typeof document !== "undefined" && doc.fullscreenElement) {
+        if (doc.exitFullscreen) {
+          await doc.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
         }
       }
     } catch {}
@@ -215,7 +252,7 @@ export default function ExamInterfacePage() {
   // ── Helper: Request fullscreen ──
   const requestExamFullscreen = async () => {
     try {
-      const elem = document.documentElement as any;
+      const elem = document.documentElement as FullscreenElement;
       if (elem.requestFullscreen) {
         await elem.requestFullscreen();
       } else if (elem.webkitRequestFullscreen) {
@@ -284,7 +321,6 @@ export default function ExamInterfacePage() {
     currentExpression,
     isLookingAway,
     isFaceDetected,
-    activeWarning: proctorWarning,
     questionStats,
   } = useExamProctor({
     activeQuestionId: currentProblem?.id,
@@ -334,7 +370,7 @@ export default function ExamInterfacePage() {
             const vds: Record<string, string> = {};
             for (const p of detData.exam.problems) {
               const defaultLang = p.supportedLangs?.[0] || "cpp";
-              codes[p.id] = STARTER_CODE[defaultLang] || "";
+              codes[p.id] = getProblemStarter(p, defaultLang);
               langs[p.id] = defaultLang;
             }
             if (detData.attempt?.submissions) {
@@ -363,7 +399,7 @@ export default function ExamInterfacePage() {
           const langs: Record<string, string> = {};
           for (const p of data.exam.problems || []) {
             const defaultLang = p.supportedLangs?.[0] || "cpp";
-            codes[p.id] = STARTER_CODE[defaultLang] || "";
+            codes[p.id] = getProblemStarter(p, defaultLang);
             langs[p.id] = defaultLang;
           }
           setCodeMap(codes);
@@ -376,8 +412,18 @@ export default function ExamInterfacePage() {
         const fallbackRes = await fetch(`/api/exams/${examId}`);
         const fallbackData = await fallbackRes.json();
         if (fallbackData.exam) {
+          const fallbackProblems: ExamProblem[] = fallbackData.exam.problems || [];
+          const fallbackCodes: Record<string, string> = {};
+          const fallbackLangs: Record<string, string> = {};
+          for (const p of fallbackProblems) {
+            const defaultLang = p.supportedLangs?.[0] || "cpp";
+            fallbackCodes[p.id] = getProblemStarter(p, defaultLang);
+            fallbackLangs[p.id] = defaultLang;
+          }
           setExamTitle(fallbackData.exam.title);
-          setProblems(fallbackData.exam.problems || []);
+          setProblems(fallbackProblems);
+          setCodeMap(fallbackCodes);
+          setLangMap(fallbackLangs);
           setLoading(false);
           return;
         }
@@ -408,34 +454,46 @@ export default function ExamInterfacePage() {
 
   // ── Strict Proctoring: Fullscreen Enforcement & Tab-Switch Lock with Password ──
   useEffect(() => {
-    const handleVisibility = () => {
-      if (document.hidden && !completed.current && !loading) {
-        violationCount.current++;
-        const nowIso = new Date().toLocaleTimeString();
-        setTabSwitchTime(nowIso);
-        const v = { type: "tab_switch", timestamp: new Date().toISOString() };
-        setViolations((prev) => [...prev, v]);
+    // A single tab switch fires both visibilitychange and window.blur. Collapse
+    // that pair into one event, allow the first one as a warning, and terminate
+    // the exam on the second one.
+    const registerTabEvent = (type: "tab_switch" | "window_blur") => {
+      if (completed.current || loading) return;
+
+      const now = Date.now();
+      if (now - lastTabEventRef.current < 1200) return;
+      lastTabEventRef.current = now;
+
+      violationCount.current += 1;
+      setTabSwitchWarnings(violationCount.current);
+
+      const nowIso = new Date().toLocaleTimeString();
+      setTabSwitchTime(nowIso);
+      const v = { type, timestamp: new Date().toISOString() };
+      setViolations((prev) => [...prev, v]);
+
+      if (violationCount.current >= 2) {
         setTabSwitchLocked(true);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        registerTabEvent("tab_switch");
       }
     };
 
     const handleBlur = () => {
-      if (!completed.current && !loading) {
-        violationCount.current++;
-        const nowIso = new Date().toLocaleTimeString();
-        setTabSwitchTime((prev) => prev || nowIso);
-        const v = { type: "window_blur", timestamp: new Date().toISOString() };
-        setViolations((prev) => [...prev, v]);
-        setTabSwitchLocked(true);
-      }
+      registerTabEvent("window_blur");
     };
 
     const handleFullscreenChange = () => {
+      const doc = document as FullscreenDocument;
       const inFs = !!(
-        document.fullscreenElement ||
-        (document as any).webkitFullscreenElement ||
-        (document as any).mozFullScreenElement ||
-        (document as any).msFullscreenElement
+        doc.fullscreenElement ||
+        doc.webkitFullscreenElement ||
+        doc.mozFullScreenElement ||
+        doc.msFullscreenElement
       );
       setIsFullscreen(inFs);
       if (!inFs && !completed.current && !loading) {
@@ -688,7 +746,7 @@ export default function ExamInterfacePage() {
               </div>
               <div className="flex items-start gap-2.5">
                 <div className="w-5 h-5 rounded-md bg-red-500/20 text-red-400 flex items-center justify-center shrink-0 mt-0.5 font-bold">4</div>
-                <span><strong>Zero-Tolerance Tab Switching:</strong> Switching tabs or minimizing immediately freezes the exam and prompts for the supervisor termination password.</span>
+                <span><strong>One Tab Switch Allowed:</strong> A single tab switch or minimize is recorded as a warning. A second one immediately freezes the exam and prompts for the supervisor termination password.</span>
               </div>
             </div>
 
@@ -855,6 +913,19 @@ export default function ExamInterfacePage() {
 
         {/* Right: Timer & Finish Action */}
         <div className="flex items-center gap-3">
+          {tabSwitchWarnings > 0 && (
+            <span
+              className={`flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-1 rounded-lg border whitespace-nowrap ${
+                tabSwitchWarnings >= 2
+                  ? "bg-red-500/20 border-red-500/40 text-red-300"
+                  : "bg-yellow-500/15 border-yellow-500/40 text-yellow-300"
+              }`}
+              title="The first tab switch is a warning; the second terminates the exam."
+            >
+              <AlertTriangle className="w-3 h-3" />
+              Tab switch {Math.min(tabSwitchWarnings, 2)}/2
+            </span>
+          )}
           {!isFullscreen && (
             <button
               onClick={requestExamFullscreen}
@@ -893,9 +964,9 @@ export default function ExamInterfacePage() {
       </header>
 
       {/* ── WORKSPACE SPLIT SCREEN ── */}
-      <div className="flex-1 flex overflow-hidden">
-        {/* LEFT PANE: Problem Description & Inputs */}
-        <section className="w-full md:w-[45%] lg:w-[42%] border-r border-border flex flex-col bg-[#101010] overflow-y-auto overscroll-contain">
+      <div className="flex-1 flex overflow-hidden min-h-0">
+        {/* LEFT PANE: Problem Description & Inputs (scrolls independently) */}
+        <section className="w-full md:w-[45%] lg:w-[42%] min-h-0 border-r border-border flex flex-col bg-[#101010] overflow-y-auto overscroll-contain">
           {currentProblem ? (
             <div className="p-6 space-y-6">
               <div>
@@ -1034,8 +1105,8 @@ export default function ExamInterfacePage() {
           )}
         </section>
 
-        {/* RIGHT PANE: Code Editor & Testcase Panel */}
-        <section className="flex-1 flex flex-col bg-[#0b0b0b] overflow-hidden">
+        {/* RIGHT PANE: Code Editor & Testcase Panel (each scrolls independently) */}
+        <section className="flex-1 min-h-0 flex flex-col bg-[#0b0b0b] overflow-hidden">
           <div className="h-12 border-b border-border bg-[#141414] flex items-center justify-between px-4 shrink-0">
             <div className="flex items-center gap-2">
               <Code2 className="w-4 h-4 text-[#E6C212]" />
@@ -1046,11 +1117,11 @@ export default function ExamInterfacePage() {
                   if (currentProblem) {
                     setLangMap((prev) => ({ ...prev, [currentProblem.id]: newLang }));
                     const currentCode = codeMap[currentProblem.id] || "";
-                    const oldStarter = STARTER_CODE[currentLang] || "";
+                    const oldStarter = getProblemStarter(currentProblem, currentLang);
                     if (!currentCode || currentCode === oldStarter) {
                       setCodeMap((prev) => ({
                         ...prev,
-                        [currentProblem.id]: STARTER_CODE[newLang] || "",
+                        [currentProblem.id]: getProblemStarter(currentProblem, newLang),
                       }));
                     }
                   }
@@ -1065,6 +1136,20 @@ export default function ExamInterfacePage() {
                   )
                 )}
               </select>
+              <button
+                onClick={() => {
+                  if (!currentProblem) return;
+                  setCodeMap((prev) => ({
+                    ...prev,
+                    [currentProblem.id]: getProblemStarter(currentProblem, currentLang),
+                  }));
+                }}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg border border-border text-[11px] text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors"
+                title="Reset editor to the default template"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Reset</span>
+              </button>
             </div>
 
             <div className="flex items-center gap-2.5">
@@ -1096,7 +1181,7 @@ export default function ExamInterfacePage() {
             </div>
           </div>
 
-          <div className="flex-1 min-h-0 relative">
+          <div className="flex-1 min-h-0 relative overflow-hidden">
             <MonacoEditor
               height="100%"
               language={MONACO_LANG_MAP[currentLang] || "plaintext"}
@@ -1147,7 +1232,7 @@ export default function ExamInterfacePage() {
           </div>
 
           {/* ── Testcase & Results Bottom Panel ── */}
-          <div className="h-56 border-t border-border bg-[#101010] flex flex-col shrink-0">
+          <div className="h-56 min-h-0 border-t border-border bg-[#101010] flex flex-col shrink-0">
             <div className="h-9 px-4 border-b border-border bg-[#141414] flex items-center justify-between">
               <div className="flex items-center gap-4">
                 <button
@@ -1186,7 +1271,7 @@ export default function ExamInterfacePage() {
               )}
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4">
               {activeTab === "testcase" ? (
                 <div className="space-y-3">
                   <div className="flex gap-2">
@@ -1359,7 +1444,6 @@ export default function ExamInterfacePage() {
           currentExpression={currentExpression}
           isLookingAway={isLookingAway}
           isFaceDetected={isFaceDetected}
-          activeWarning={proctorWarning}
         />
       )}
     </div>

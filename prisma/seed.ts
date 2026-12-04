@@ -11,6 +11,7 @@ import { CSS_COURSE_ID, seedCssCourse } from "./seeds/seed-css";
 import { JAVA_COURSE_ID, seedJavaCourse } from "./seeds/seed-java";
 import { PYTHON_COURSE_ID, seedPythonCourse } from "./seeds/seed-python";
 import { C_COURSE_ID, seedCCourse } from "./seeds/seed-c";
+import { seedDsaExam } from "./seeds/seed-exam-dsa";
 
 type TestCase = {
   input: string;
@@ -80,6 +81,7 @@ async function main() {
   await seedJavaCourse();
   await seedPythonCourse();
   await seedCCourse();
+  await seedDsaExam();
   console.log("Seed completed successfully.");
 }
 

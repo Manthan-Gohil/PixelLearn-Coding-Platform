@@ -1,8 +1,8 @@
 import { spawn } from "child_process";
-import path from "path";
 import type { ExecutionResult, LanguageStrategy } from "./types";
 import {
   DOCKER_TIMEOUT_MS,
+  DOCKER_BUILD_TIMEOUT_MS,
   DOCKER_MEMORY_LIMIT,
   DOCKER_CPU_LIMIT,
   DOCKER_NETWORK,
@@ -65,6 +65,8 @@ function getHostUserArgs(): string[] {
 //   - Every container is created with --rm, so Docker cleans it up
 //     automatically when it exits. If a timeout kills the container,
 //     we also do a best-effort `docker rm -f` to handle edge cases.
+//   - Batch execution (used by exams) compiles ONCE and then runs every test
+//     case container in parallel, instead of recompiling per test case.
 
 /**
  * Converts a Windows-style path to a Docker Desktop bind-mount path.
@@ -184,44 +186,34 @@ export class DockerExecutor {
     }
   }
 
-  /**
-   * Executes user code inside a Docker container.
-   *
-   * Flow:
-   *   1. If the strategy has buildCommands (compilation step), run them first
-   *      in a container that mounts the job directory as read-write.
-   *   2. Run the execution command in a container with the same mount.
-   *   3. Capture stdout, stderr, exit code, and timing.
-   *
-   * The job directory is bind-mounted at /code inside the container.
-   * All containers use --rm for automatic cleanup.
-   */
-  static async execute(
-    strategy: LanguageStrategy,
-    jobDir: string,
-    stdin: string,
-  ): Promise<ExecutionResult> {
+  /** Runs a Docker operation while holding one concurrency slot. */
+  private static async withSlot<T>(operation: () => Promise<T>): Promise<T> {
     await acquireSlot();
     try {
-      return await DockerExecutor.executeInternal(strategy, jobDir, stdin);
+      return await operation();
     } finally {
       releaseSlot();
     }
   }
 
-  private static async executeInternal(
+  /**
+   * Compiles the program once (if the strategy has build commands).
+   * Returns an ExecutionResult describing the failure, or null on success.
+   */
+  private static async build(
     strategy: LanguageStrategy,
     jobDir: string,
-    stdin: string,
-  ): Promise<ExecutionResult> {
-    const startTime = Date.now();
-    const dockerMountPath = toDockerPath(jobDir);
-    const containerWorkdir = "/code";
-    const userArgs = getHostUserArgs();
+  ): Promise<ExecutionResult | null> {
+    const buildCommands = strategy.buildCommands;
+    if (!buildCommands || buildCommands.length === 0) return null;
 
-    // ── Step 1: Compilation (if needed) ─────────────────────────────────────
-    if (strategy.buildCommands && strategy.buildCommands.length > 0) {
-      for (const buildCmd of strategy.buildCommands) {
+    return DockerExecutor.withSlot(async () => {
+      const startTime = Date.now();
+      const dockerMountPath = toDockerPath(jobDir);
+      const containerWorkdir = "/code";
+      const userArgs = getHostUserArgs();
+
+      for (const buildCmd of buildCommands) {
         const buildArgs = [
           "run",
           "--rm",
@@ -239,7 +231,7 @@ export class DockerExecutor {
         ];
 
         const buildResult = await spawnAsync("docker", buildArgs, {
-          timeout: DOCKER_TIMEOUT_MS,
+          timeout: DOCKER_BUILD_TIMEOUT_MS,
         });
 
         if (buildResult.timedOut) {
@@ -263,52 +255,103 @@ export class DockerExecutor {
           };
         }
       }
-    }
 
-    // ── Step 2: Execution ───────────────────────────────────────────────────
-    const runArgs = [
-      "run",
-      "--rm",
-      "-i", // Keep stdin open so we can pipe user input
-      ...userArgs,
-      // Resource limits
-      `--memory=${DOCKER_MEMORY_LIMIT}`,
-      `--cpus=${DOCKER_CPU_LIMIT}`,
-      `--network=${DOCKER_NETWORK}`,
-      `--pids-limit=${DOCKER_PIDS_LIMIT}`,
-      // Mount job directory
-      "-v", `${dockerMountPath}:${containerWorkdir}`,
-      "-w", containerWorkdir,
-      // Docker image
-      strategy.dockerImage,
-      // Run command
-      ...strategy.runCommand,
-    ];
-
-    const runResult = await spawnAsync("docker", runArgs, {
-      timeout: DOCKER_TIMEOUT_MS,
-      stdinData: stdin,
+      return null;
     });
+  }
 
-    const executionTime = Date.now() - startTime;
+  /** Runs the compiled program once with the given stdin. */
+  private static async runOne(
+    strategy: LanguageStrategy,
+    jobDir: string,
+    stdin: string,
+  ): Promise<ExecutionResult> {
+    return DockerExecutor.withSlot(async () => {
+      const startTime = Date.now();
+      const dockerMountPath = toDockerPath(jobDir);
+      const containerWorkdir = "/code";
+      const userArgs = getHostUserArgs();
 
-    if (runResult.timedOut) {
+      const runArgs = [
+        "run",
+        "--rm",
+        "-i", // Keep stdin open so we can pipe user input
+        ...userArgs,
+        // Resource limits
+        `--memory=${DOCKER_MEMORY_LIMIT}`,
+        `--cpus=${DOCKER_CPU_LIMIT}`,
+        `--network=${DOCKER_NETWORK}`,
+        `--pids-limit=${DOCKER_PIDS_LIMIT}`,
+        // Mount job directory
+        "-v", `${dockerMountPath}:${containerWorkdir}`,
+        "-w", containerWorkdir,
+        // Docker image
+        strategy.dockerImage,
+        // Run command
+        ...strategy.runCommand,
+      ];
+
+      const runResult = await spawnAsync("docker", runArgs, {
+        timeout: DOCKER_TIMEOUT_MS,
+        stdinData: stdin,
+      });
+
+      const executionTime = Date.now() - startTime;
+
+      if (runResult.timedOut) {
+        return {
+          stdout: runResult.stdout,
+          stderr: "Execution timed out. Your program may contain an infinite loop.",
+          exitCode: 1,
+          executionTime,
+          success: false,
+          timedOut: true,
+        };
+      }
+
       return {
         stdout: runResult.stdout,
-        stderr: "Execution timed out. Your program may contain an infinite loop.",
-        exitCode: 1,
+        stderr: runResult.stderr,
+        exitCode: runResult.exitCode,
         executionTime,
-        success: false,
-        timedOut: true,
+        success: runResult.exitCode === 0,
       };
+    });
+  }
+
+  /**
+   * Executes user code inside a Docker container (single stdin).
+   */
+  static async execute(
+    strategy: LanguageStrategy,
+    jobDir: string,
+    stdin: string,
+  ): Promise<ExecutionResult> {
+    const failure = await DockerExecutor.build(strategy, jobDir);
+    if (failure) return failure;
+    return DockerExecutor.runOne(strategy, jobDir, stdin);
+  }
+
+  /**
+   * Executes the same program against multiple stdin inputs.
+   * The build step runs once, then every test case runs in parallel
+   * (bounded by the global container concurrency limit).
+   */
+  static async executeBatch(
+    strategy: LanguageStrategy,
+    jobDir: string,
+    inputs: string[],
+  ): Promise<ExecutionResult[]> {
+    if (inputs.length === 0) return [];
+
+    const failure = await DockerExecutor.build(strategy, jobDir);
+    if (failure) {
+      // Compilation failed — every test case has the same verdict.
+      return inputs.map(() => ({ ...failure }));
     }
 
-    return {
-      stdout: runResult.stdout,
-      stderr: runResult.stderr,
-      exitCode: runResult.exitCode,
-      executionTime,
-      success: runResult.exitCode === 0,
-    };
+    return Promise.all(
+      inputs.map((stdin) => DockerExecutor.runOne(strategy, jobDir, stdin)),
+    );
   }
 }
